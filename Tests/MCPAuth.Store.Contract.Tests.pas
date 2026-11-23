@@ -79,6 +79,12 @@ type
     procedure ConcurrentSavesOfSameAccountForTwoUsersKeepBothRows;
 
     [Test]
+    procedure AccountsDifferingOnlyInObjectIdCaseAreSeparate;
+
+    [Test]
+    procedure IdentitiesDifferingOnlyInObjectIdCaseAreSeparate;
+
+    [Test]
     procedure ListForUserReturnsOnlyOwnAccounts;
 
     [Test]
@@ -455,6 +461,42 @@ begin
   Assert.AreEqual(0, FFailures);
   Assert.AreEqual(1, FStores.LinkedAccounts.ListForUser('user-1').Count);
   Assert.AreEqual(1, FStores.LinkedAccounts.ListForUser('user-2').Count);
+end;
+
+procedure TStoreContractTests.AccountsDifferingOnlyInObjectIdCaseAreSeparate;
+begin
+  RequireStore;
+
+  const Upper = NewAccount('user-1', 'Subject:A');
+  const Lower = NewAccount('user-1', Upper.Key.ObjectId.ToLowerInvariant);
+
+  FStores.LinkedAccounts.Save(Upper);
+  FStores.LinkedAccounts.Save(Lower);
+
+  var Found: TLinkedAccount;
+  Assert.AreEqual(2, FStores.LinkedAccounts.ListForUser('user-1').Count);
+  Assert.IsTrue(FStores.LinkedAccounts.TryFind('user-1', Upper.Key, Found));
+  Assert.AreEqual(Upper.Key.ObjectId, Found.Key.ObjectId, False);
+  Assert.IsTrue(FStores.LinkedAccounts.TryFind('user-1', Lower.Key, Found));
+  Assert.AreEqual(Lower.Key.ObjectId, Found.Key.ObjectId, False);
+end;
+
+procedure TStoreContractTests.IdentitiesDifferingOnlyInObjectIdCaseAreSeparate;
+begin
+  RequireStore;
+  SaveUser('user-1');
+  SaveUser('user-2');
+  const Upper = NewIdentity('user-1', 'tenant-1', 'Subject:A');
+  const Lower = NewIdentity('user-2', 'tenant-1', Upper.Key.ObjectId.ToLowerInvariant);
+
+  FStores.LoginIdentities.Save(Upper);
+  FStores.LoginIdentities.Save(Lower);
+
+  var Found: TLoginIdentity;
+  Assert.IsTrue(FStores.LoginIdentities.TryFind(Upper.Key, Found));
+  Assert.AreEqual('user-1', Found.UserId);
+  Assert.IsTrue(FStores.LoginIdentities.TryFind(Lower.Key, Found));
+  Assert.AreEqual('user-2', Found.UserId);
 end;
 
 procedure TStoreContractTests.ListForUserReturnsOnlyOwnAccounts;
