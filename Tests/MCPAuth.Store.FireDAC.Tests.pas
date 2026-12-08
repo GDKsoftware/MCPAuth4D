@@ -5,6 +5,7 @@ interface
 uses
   DUnitX.TestFramework,
   MCPAuth.Clock.Interfaces,
+  MCPAuth.Identity.Types,
   MCPAuth.Store.Interfaces,
   MCPAuth.Store.Contract.Tests,
   MCPAuth.Store.FireDAC.Interfaces,
@@ -26,6 +27,9 @@ type
     procedure InsertUserWithAccount(const UserId, ObjectId, LinkedAt: string);
     procedure InsertAccount(const UserId, ObjectId, LinkedAt: string);
     function IdentityKeyOf(const UserId: string): string;
+    function InsertLowerCaseKeyedUser(const UserId: string; const Key: TAccountKey): TAccountKey;
+    function KeyedInsert(const Template, UserId: string; const Key: TAccountKey): string;
+    function KeyOf(const Provider, TenantId, ObjectId: string): TAccountKey;
 
   protected
     function CreateStore(const Clock: IClock): TStoreSet; override;
@@ -55,6 +59,9 @@ type
 
     [Test]
     procedure Migration0004GivesExistingUsersTheirOldestAccount;
+
+    [Test]
+    procedure Migration0005KeepsCaseOfObjectIdsInKeys;
   end;
 
 implementation
@@ -83,6 +90,14 @@ const
   InsertTestAccount = 'INSERT INTO mcpauth_linked_accounts (account_key, provider, tenant_id, object_id, user_id, display_name, user_name, ' +
                       'granted_scopes, protected_refresh_token, needs_reconnect, linked_at, updated_at) VALUES (''microsoft:tenant-1:%0:s'', ' +
                       '''microsoft'', ''tenant-1'', ''%0:s'', ''%1:s'', ''%0:s'', ''%0:s@example.test'', ''openid'', ''\x00'', false, ''%2:s'', ''%2:s'')';
+  InsertLowerCaseKeyedAccount = 'INSERT INTO mcpauth_linked_accounts (account_key, provider, tenant_id, object_id, user_id, display_name, ' +
+                                'user_name, granted_scopes, protected_refresh_token, needs_reconnect, linked_at, updated_at) VALUES ' +
+                                '(lower(''%0:s''), ''%1:s'', ''%2:s'', ''%3:s'', ''%4:s'', ''%4:s'', ''%4:s@example.test'', ''openid'', ''\x00'', ' +
+                                'false, ''%5:s'', ''%5:s'')';
+  InsertLowerCaseKeyedIdentity = 'INSERT INTO mcpauth_login_identities (identity_key, provider, tenant_id, object_id, user_id, user_name, ' +
+                                 'created_at, last_login_at) VALUES (lower(''%0:s''), ''%1:s'', ''%2:s'', ''%3:s'', ''%4:s'', ' +
+                                 '''%4:s@example.test'', ''%5:s'', ''%5:s'')';
+  LegacyLinkedAt = '2026-06-01 10:00:00+00';
 
 { TFireDACStoreContractTests }
 
@@ -271,6 +286,43 @@ begin
   end;
 end;
 
+procedure TFireDACStoreContractTests.Migration0005KeepsCaseOfObjectIdsInKeys;
+begin
+  RequireStore;
+
+  const FolderName = Format('mcpauth-0005-%s', [TGUID.NewGuid.ToString]);
+  const MigrationsPath = TPath.Combine(TPath.GetTempPath, FolderName);
+  try
+    DropSchema;
+    CopyMigrations(MigrationsPath, 4);
+    TFireDACMigrations.Apply(FFactory, 'postgres', MigrationsPath);
+    const MixedCase = InsertLowerCaseKeyedUser('u1', KeyOf('acme', '', '00u1AbcDEF'));
+    const Guid = InsertLowerCaseKeyedUser('u2', KeyOf('microsoft', '72f988bf-86f1-41af-91ab-2d7cd011db47', '0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9'));
+    const LowerCase = InsertLowerCaseKeyedUser('u3', KeyOf('acme', '', 'plain-subject'));
+
+    CopyMigrations(MigrationsPath, 5);
+    TFireDACMigrations.Apply(FFactory, 'postgres', MigrationsPath);
+
+    const Clock: IClock = TFakeClock.Create(EncodeDateTime(2026, 6, 1, 12, 0, 0, 0));
+    const Stores = TFireDACStore.CreateSet(FFactory, Clock);
+    var Account: TLinkedAccount;
+    var Identity: TLoginIdentity;
+    Assert.IsTrue(Stores.LinkedAccounts.TryFind('u1', MixedCase, Account), 'mixed-case object id rekeyed');
+    Assert.IsTrue(Account.NeedsReconnect, 'rekeyed account needs a reconnect');
+    Assert.IsTrue(Stores.LoginIdentities.TryFind(MixedCase, Identity), 'mixed-case login identity rekeyed');
+    Assert.AreEqual('u1', Identity.UserId);
+    Assert.IsTrue(Stores.LinkedAccounts.TryFind('u2', Guid, Account), 'guid object id kept');
+    Assert.IsFalse(Account.NeedsReconnect, 'guid account unchanged');
+    Assert.IsTrue(Stores.LoginIdentities.TryFind(Guid, Identity), 'guid login identity kept');
+    Assert.IsTrue(Stores.LinkedAccounts.TryFind('u3', LowerCase, Account), 'lower-case object id kept');
+    Assert.IsFalse(Account.NeedsReconnect, 'lower-case account unchanged');
+    Assert.IsTrue(Stores.LoginIdentities.TryFind(LowerCase, Identity), 'lower-case login identity kept');
+  finally
+    TDirectory.Delete(MigrationsPath, True);
+    RecreateSchema;
+  end;
+end;
+
 procedure TFireDACStoreContractTests.CopyMigrations(const TargetPath: string; const UpToVersion: Integer);
 begin
   const SourceFolder = TPath.Combine(TTestPostgres.MigrationsPath, 'postgres');
@@ -307,6 +359,28 @@ begin
   finally
     Connection.Free;
   end;
+end;
+
+function TFireDACStoreContractTests.InsertLowerCaseKeyedUser(const UserId: string; const Key: TAccountKey): TAccountKey;
+begin
+  TTestPostgres.Execute(FFactory, Format(InsertTestUser, [UserId, LegacyLinkedAt]));
+  TTestPostgres.Execute(FFactory, KeyedInsert(InsertLowerCaseKeyedAccount, UserId, Key));
+  TTestPostgres.Execute(FFactory, KeyedInsert(InsertLowerCaseKeyedIdentity, UserId, Key));
+  Result := Key;
+end;
+
+function TFireDACStoreContractTests.KeyedInsert(const Template, UserId: string; const Key: TAccountKey): string;
+begin
+  Result := Format(Template, [Key.Value, Key.Provider, Key.TenantId, Key.ObjectId, UserId, LegacyLinkedAt]);
+end;
+
+function TFireDACStoreContractTests.KeyOf(const Provider, TenantId, ObjectId: string): TAccountKey;
+begin
+  Result := Default(TAccountKey);
+
+  Result.Provider := Provider;
+  Result.TenantId := TenantId;
+  Result.ObjectId := ObjectId;
 end;
 
 end.
