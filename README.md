@@ -79,7 +79,7 @@ powershell -File build/build.ps1 -Project Server/MCPAuthServer.dpr -Platform Lin
 The executable lands in `bin/Linux64/Release`. Deploy it with the `templates/` folder next to it, plus `migrations/` for PostgreSQL. [docs/deployment.md](docs/deployment.md) has a systemd unit and an nginx configuration.
 
 - `MCPAuthServer` runs until Ctrl+C (Windows) or SIGINT/SIGTERM (Linux), then stops both listeners and the maintenance thread.
-- `MCPAuthServer --hash-secret` reads a service secret from standard input and prints its hash for the registry. `MCPAuthServer --hash-secret <secret>` also works, but leaves the secret in the shell history.
+- `MCPAuthServer --hash-secret` reads a service secret from standard input and prints its hash for the registry. A UTF-8 byte order mark before the secret, which Windows PowerShell 5.1 writes when it pipes text, is not part of the secret. `MCPAuthServer --hash-secret <secret>` also works, but leaves the secret in the shell history.
 - Once per hour a maintenance thread deletes expired tokens and sessions.
 - A configuration error stops the program at startup with a message that names the variable, never its value. The program also refuses to start when a resource in the registry uses a provider that is not configured.
 
