@@ -27,7 +27,8 @@ uses
 type
   // The composition root of the auth server program: builds the store, the registry, the upstream providers,
   // the authorization server, the controllers and the public and internal listeners, and owns them all.
-  // Start raises EServerConfiguration for a configuration that cannot work, before any listener opens.
+  // Start raises EServerConfiguration for a configuration that cannot work, and ESecretError when the OpenSSL
+  // libraries cannot be loaded, before any listener opens.
   TServerComposition = class
   private
     FSettings: TServerSettings;
@@ -62,6 +63,7 @@ type
     function BuildMicrosoftProvider: IUpstreamProvider;
     procedure GuardRegistryProviders;
     procedure GuardTemplates;
+    procedure GuardOpenSsl;
     procedure BuildServices;
     procedure BuildRouters;
     procedure StartListeners;
@@ -91,6 +93,7 @@ uses
   Spring.Collections,
   MCPServer.Logger,
   MCPAuth.Clock,
+  MCPAuth.Secret.OpenSsl,
   MCPAuth.Secret.Token,
   MCPAuth.Secret.AesGcm,
   MCPAuth.Store.Memory,
@@ -204,6 +207,7 @@ begin
   BuildProviders;
   GuardRegistryProviders;
   GuardTemplates;
+  GuardOpenSsl;
   BuildStores;
   BuildServices;
   BuildRouters;
@@ -279,6 +283,12 @@ begin
   const IsProjectTemplatesMissing = (HasProjectTemplates and not TDirectory.Exists(FSettings.ProjectTemplatesPath));
   if IsProjectTemplatesMissing then
     raise EServerConfiguration.Create(ProjectTemplatesMissing);
+end;
+
+procedure TServerComposition.GuardOpenSsl;
+begin
+  // Every token and every stored refresh token needs OpenSSL; without it the first sign-in would fail with a 500.
+  TOpenSsl.EnsureLoaded;
 end;
 
 procedure TServerComposition.BuildStores;

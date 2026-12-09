@@ -81,7 +81,7 @@ The executable lands in `bin/Linux64/Release`. Deploy it with the `templates/` f
 - `MCPAuthServer` runs until Ctrl+C (Windows) or SIGINT/SIGTERM (Linux), then stops both listeners and the maintenance thread.
 - `MCPAuthServer --hash-secret` reads a service secret from standard input and prints its hash for the registry. A UTF-8 byte order mark before the secret, which Windows PowerShell 5.1 writes when it pipes text, is not part of the secret. `MCPAuthServer --hash-secret <secret>` also works, but leaves the secret in the shell history.
 - Once per hour a maintenance thread deletes expired tokens and sessions.
-- A configuration error stops the program at startup with a message that names the variable, never its value. The program also refuses to start when a resource in the registry uses a provider that is not configured.
+- A configuration error stops the program at startup with a message that names the variable, never its value. The program also refuses to start when a resource in the registry uses a provider that is not configured, or when the OpenSSL 3 libraries cannot be loaded.
 
 The program uses `TAllowAllAccessPolicy`: every account the upstream provider accepts can sign in. With the multi-tenant Microsoft provider that is any work or school account, and each MCP server decides what a user may do. To limit sign-in, for example to some tenants, compose your own program from the library units (`MCPAuth.Server.Composition` is the template) and pass your own `IAccessPolicy` to `TLinkedAccounts`.
 
