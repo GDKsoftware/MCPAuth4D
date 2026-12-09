@@ -24,7 +24,7 @@ const
 
 function TTokenGenerator.NewToken: string;
 begin
-  const Bytes = TOpenSsl.RandomBytes(TokenByteLength);
+  const Bytes = TOpenSsl.PrivateRandomBytes(TokenByteLength);
 
   Result := TNetEncoding.Base64URL.EncodeBytesToString(Bytes);
 end;

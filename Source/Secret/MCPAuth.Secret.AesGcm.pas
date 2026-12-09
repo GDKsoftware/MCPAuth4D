@@ -83,7 +83,7 @@ function TAesGcmProtector.Protect(const Plain, Context: string): TBytes;
 begin
   const KeyId = FKeyRing.CurrentKeyId;
   const Key = GetCurrentKey;
-  const Nonce = TOpenSsl.RandomBytes(NonceLength);
+  const Nonce = TOpenSsl.PublicRandomBytes(NonceLength);
   const PlainBytes = TEncoding.UTF8.GetBytes(Plain);
   const Aad = TEncoding.UTF8.GetBytes(Context);
 
