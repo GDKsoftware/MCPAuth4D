@@ -17,6 +17,9 @@ type
 
   public
     class function Run: Integer; static;
+    // The secret on a line that standard input decoded with CodePage. A line that starts with a UTF-8 byte order
+    // mark is UTF-8 whatever that code page is; Windows PowerShell 5.1 writes one or two of them before piped text.
+    class function SecretFromInputLine(const Line: string; const CodePage: Cardinal): string; static;
   end;
 
 implementation
@@ -34,6 +37,7 @@ const
   ExitSuccess = 0;
   ExitStartupFailed = 1;
   ExitUsage = 2;
+  ByteOrderMarkChar = #$FEFF;
 
 resourcestring
   EmptySecret = 'No secret given; pass it after --hash-secret or on standard input';
@@ -76,7 +80,27 @@ begin
 
   var Line: string;
   Readln(Line);
-  Result := Line.Trim;
+  Result := SecretFromInputLine(Line, GetTextCodePage(Input));
+end;
+
+class function TServerCommandLine.SecretFromInputLine(const Line: string; const CodePage: Cardinal): string;
+begin
+  const InputEncoding = TEncoding.GetEncoding(CodePage);
+  try
+    const Utf8Preamble = TEncoding.UTF8.GetPreamble;
+    const ByteOrderMark = InputEncoding.GetString(Utf8Preamble);
+    const HasByteOrderMark = Line.StartsWith(ByteOrderMark);
+    if not HasByteOrderMark then
+      Exit(Line.Trim);
+
+    const TextAfterMark = Line.Substring(ByteOrderMark.Length);
+    const Utf8Bytes = InputEncoding.GetBytes(TextAfterMark);
+    const Utf8Line = TEncoding.UTF8.GetString(Utf8Bytes);
+    const Unmarked = Utf8Line.TrimLeft([ByteOrderMarkChar]);
+    Result := Unmarked.Trim;
+  finally
+    InputEncoding.Free;
+  end;
 end;
 
 class function TServerCommandLine.RunServer: Integer;

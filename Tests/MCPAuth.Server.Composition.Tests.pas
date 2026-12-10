@@ -13,10 +13,14 @@ type
   private
     FRegistryPath: string;
     FVariables: IDictionary<string, string>;
+    FOpenSslPath: string;
+    FEmptyFolder: string;
 
     function LoadSettings: TServerSettings;
     procedure WriteRegistry(const Provider: string);
     function StatusOf(const Method, Url: string): Integer;
+    procedure HideOpenSsl;
+    procedure RestoreOpenSsl;
 
   public
     [Setup]
@@ -33,6 +37,9 @@ type
 
     [Test]
     procedure StartedServerKeepsInternalEndpointsOffThePublicListener;
+
+    [Test]
+    procedure MissingOpenSslFailsStartup;
   end;
 
 implementation
@@ -45,6 +52,8 @@ uses
   System.NetConsts,
   System.Net.URLClient,
   System.Net.HttpClient,
+  TaurusTLSLoader,
+  MCPAuth.Secret.Interfaces,
   MCPAuth.Secret.Hash,
   MCPAuth.Server.Exceptions,
   MCPAuth.Server.Composition;
@@ -121,6 +130,24 @@ begin
   end;
 end;
 
+procedure TServerCompositionTests.HideOpenSsl;
+begin
+  FEmptyFolder := TPath.Combine(TPath.GetTempPath, TGUID.NewGuid.ToString);
+  TDirectory.CreateDirectory(FEmptyFolder);
+
+  const Loader = GetOpenSSLLoader;
+  FOpenSslPath := Loader.OpenSSLPath;
+  Loader.Unload;
+  Loader.OpenSSLPath := FEmptyFolder;
+end;
+
+procedure TServerCompositionTests.RestoreOpenSsl;
+begin
+  const Loader = GetOpenSSLLoader;
+  Loader.OpenSSLPath := FOpenSslPath;
+  TDirectory.Delete(FEmptyFolder);
+end;
+
 procedure TServerCompositionTests.ResourceWithInactiveProviderFailsStartup;
 begin
   WriteRegistry('microsoft');
@@ -179,6 +206,33 @@ begin
     Assert.AreEqual(StatusOk, MetadataStatus);
     Assert.AreEqual(StatusNotFound, PublicIntrospectStatus);
     Assert.AreEqual(StatusUnauthorized, InternalIntrospectStatus);
+    Assert.IsFalse(Composition.IsRunning);
+  finally
+    Composition.Free;
+  end;
+end;
+
+procedure TServerCompositionTests.MissingOpenSslFailsStartup;
+begin
+  WriteRegistry('microsoft');
+  FVariables['MCPAUTH_MICROSOFT_CLIENT_ID']     := 'client-id';
+  FVariables['MCPAUTH_MICROSOFT_CLIENT_SECRET'] := 'client-secret';
+  const Composition = TServerComposition.Create(LoadSettings);
+  try
+    var Message := '';
+    HideOpenSsl;
+    try
+      try
+        Composition.Start;
+      except
+        on E: ESecretError do
+          Message := E.Message;
+      end;
+    finally
+      RestoreOpenSsl;
+    end;
+
+    Assert.Contains(Message, 'OpenSSL');
     Assert.IsFalse(Composition.IsRunning);
   finally
     Composition.Free;
