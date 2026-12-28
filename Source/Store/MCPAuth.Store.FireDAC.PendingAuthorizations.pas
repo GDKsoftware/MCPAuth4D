@@ -28,6 +28,7 @@ type
     procedure Put(const Pending: TPendingAuthorization);
     function TryGet(const Id: string; out Pending: TPendingAuthorization): Boolean;
     function TryTake(const Id: string; out Pending: TPendingAuthorization): Boolean;
+    function Count: Integer;
     function DeleteExpired(const NowUtc: TDateTime): Integer;
   end;
 
@@ -44,6 +45,7 @@ const
   AuthorizeText = 'authorize';
   LinkAccountText = 'link_account';
   PortalText = 'portal';
+  CountEntries = 'SELECT COUNT(*) AS entry_count FROM mcpauth_pending_authorizations';
 
 { TFireDACPendingAuthorizationStore }
 
@@ -147,6 +149,18 @@ begin
       Pending := ReadPending(Command);
     end;
     Result := (IsFound and (Pending.ExpiresAtUtc > FClock.NowUtc));
+  finally
+    Command.Free;
+  end;
+end;
+
+function TFireDACPendingAuthorizationStore.Count: Integer;
+begin
+  const Command = TFireDACCommand.Create(FFactory, CountEntries);
+  try
+    Command.Open;
+
+    Result := Command.Int('entry_count');
   finally
     Command.Free;
   end;

@@ -29,6 +29,7 @@ type
 
     class function QueryParam(const Url, Name: string): string; static;
 
+    procedure BuildServer;
     function BuildResourceRegistryJson: string;
     procedure RegisterClient;
     function AuthorizeRequest(const Resource: string): TAuthorizeRequest;
@@ -41,6 +42,8 @@ type
     function ObtainTokens(const Resource: string): TTokenResponse;
     function ErrorCodeOf(const Action: TProc): string;
     function IsTokenKnown(const Token: string): Boolean;
+    function RefreshAfterDays(const Tokens: TTokenResponse; const Days: Integer): TTokenResponse;
+    function ErrorCodeOfPortalLogin: string;
 
   public
     [Setup]
@@ -83,6 +86,30 @@ type
     procedure PlainChallengeMethodIsRejected;
 
     [Test]
+    procedure ChallengeOfOtherLengthThanAnS256HashIsRejected;
+
+    [Test]
+    procedure ChallengeWithOtherCharactersThanBase64UrlIsRejected;
+
+    [Test]
+    procedure StateOfTheMaximumLengthIsReturnedUnchanged;
+
+    [Test]
+    procedure StateOverTheMaximumLengthIsRejected;
+
+    [Test]
+    procedure StateOfAnyLengthIsAcceptedWithoutLimit;
+
+    [Test]
+    procedure SignInBeyondTheLimitOfPendingSignInsIsRefused;
+
+    [Test]
+    procedure ExpiredSignInsMakeRoomForNewOnes;
+
+    [Test]
+    procedure PendingSignInsAreNotLimitedWithoutLimit;
+
+    [Test]
     procedure OtherScopeIsInvalidScope;
 
     [Test]
@@ -90,6 +117,21 @@ type
 
     [Test]
     procedure RefreshReuseRevokesFamily;
+
+    [Test]
+    procedure RefreshKeepsWorkingWithinTheGrantLifetime;
+
+    [Test]
+    procedure GrantEndsAfterItsLifetimeHoweverOftenItIsRefreshed;
+
+    [Test]
+    procedure AccessTokenDoesNotOutliveTheGrant;
+
+    [Test]
+    procedure GrantWithoutLifetimeKeepsRefreshing;
+
+    [Test]
+    procedure RefreshedGrantKeepsItsAuthorizationTime;
 
     [Test]
     procedure AccessTokenIsNotAcceptedAsRefreshToken;
@@ -169,6 +211,8 @@ const
   OtherUser = 'user-2';
   KeyId = 'k1';
   KeyLength = 32;
+  RefreshIntervalDays = 29;
+  SecondsPerDay = 86400;
 
 { TAuthorizationServerTests }
 
@@ -200,6 +244,12 @@ begin
   FSettings := TMCPAuthSettings.Defaults(Issuer);
   FVerifier := TPkce.NewVerifier;
 
+  BuildServer;
+  RegisterClient;
+end;
+
+procedure TAuthorizationServerTests.BuildServer;
+begin
   var Key: TBytes;
   SetLength(Key, KeyLength);
   FillChar(Key[0], KeyLength, 3);
@@ -212,7 +262,6 @@ begin
   const Registry = TJsonResourceRegistry.FromJson(BuildResourceRegistryJson);
 
   FServer := TAuthorizationServer.Create(FStores, Registry, Providers, Accounts, TTokenGenerator.Create, FSettings, FClockReference);
-  RegisterClient;
 end;
 
 procedure TAuthorizationServerTests.TearDown;
@@ -331,6 +380,22 @@ function TAuthorizationServerTests.IsTokenKnown(const Token: string): Boolean;
 begin
   var Issued: TIssuedToken;
   Result := FStores.Tokens.TryGet(TTokenHash.Of(Token), Issued);
+end;
+
+function TAuthorizationServerTests.RefreshAfterDays(const Tokens: TTokenResponse; const Days: Integer): TTokenResponse;
+begin
+  FClock.AdvanceSeconds(Days * SecondsPerDay);
+
+  Result := FServer.ExchangeToken(RefreshRequest(Tokens.RefreshToken));
+end;
+
+function TAuthorizationServerTests.ErrorCodeOfPortalLogin: string;
+begin
+  Result := ErrorCodeOf(
+    procedure
+    begin
+      FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+    end);
 end;
 
 procedure TAuthorizationServerTests.FullCodeFlowIssuesTokensBoundToResource;
@@ -488,6 +553,121 @@ begin
   Assert.AreEqual(TOAuthErrorCode.InvalidRequest, ErrorCode);
 end;
 
+procedure TAuthorizationServerTests.ChallengeOfOtherLengthThanAnS256HashIsRejected;
+begin
+  var Request := AuthorizeRequest(ResourceA);
+  Request.CodeChallenge := Request.CodeChallenge + 'A';
+
+  const ErrorCode = ErrorCodeOf(
+    procedure
+    begin
+      FServer.BeginAuthorize(Request);
+    end);
+
+  Assert.AreEqual(TOAuthErrorCode.InvalidRequest, ErrorCode);
+  Assert.AreEqual(0, FStores.Pending.Count, 'nothing stored');
+end;
+
+procedure TAuthorizationServerTests.ChallengeWithOtherCharactersThanBase64UrlIsRejected;
+begin
+  var Request := AuthorizeRequest(ResourceA);
+  Request.CodeChallenge := Request.CodeChallenge.Substring(1) + '+';
+
+  const ErrorCode = ErrorCodeOf(
+    procedure
+    begin
+      FServer.BeginAuthorize(Request);
+    end);
+
+  Assert.AreEqual(TOAuthErrorCode.InvalidRequest, ErrorCode);
+end;
+
+procedure TAuthorizationServerTests.StateOfTheMaximumLengthIsReturnedUnchanged;
+begin
+  var Request := AuthorizeRequest(ResourceA);
+  Request.State := StringOfChar('s', FSettings.MaxStateLength);
+
+  const Start = FServer.BeginAuthorize(Request);
+  const Completion = FServer.CompleteUpstream(CallbackFor(Start));
+  const Redirect = FServer.Approve(Completion.PendingId, Completion.UserId);
+
+  Assert.AreEqual(Request.State, QueryParam(Redirect, 'state'));
+end;
+
+procedure TAuthorizationServerTests.StateOverTheMaximumLengthIsRejected;
+begin
+  var Request := AuthorizeRequest(ResourceA);
+  Request.State := StringOfChar('s', FSettings.MaxStateLength + 1);
+
+  const ErrorCode = ErrorCodeOf(
+    procedure
+    begin
+      FServer.BeginAuthorize(Request);
+    end);
+
+  Assert.AreEqual(TOAuthErrorCode.InvalidRequest, ErrorCode);
+  Assert.AreEqual(0, FStores.Pending.Count, 'nothing stored');
+end;
+
+procedure TAuthorizationServerTests.StateOfAnyLengthIsAcceptedWithoutLimit;
+begin
+  const DefaultMaximum = FSettings.MaxStateLength;
+  FSettings.MaxStateLength := 0;
+  BuildServer;
+  var Request := AuthorizeRequest(ResourceA);
+  Request.State := StringOfChar('s', DefaultMaximum + 1);
+
+  FServer.BeginAuthorize(Request);
+
+  Assert.AreEqual(1, FStores.Pending.Count);
+end;
+
+procedure TAuthorizationServerTests.SignInBeyondTheLimitOfPendingSignInsIsRefused;
+begin
+  FSettings.MaxPendingSignIns := 2;
+  BuildServer;
+  FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+  FServer.BeginAuthorize(AuthorizeRequest(ResourceA));
+
+  const LoginError = ErrorCodeOfPortalLogin;
+  const AuthorizeError = ErrorCodeOf(
+    procedure
+    begin
+      FServer.BeginAuthorize(AuthorizeRequest(ResourceA));
+    end);
+
+  Assert.AreEqual(TOAuthErrorCode.TemporarilyUnavailable, LoginError, 'portal sign-in');
+  Assert.AreEqual(TOAuthErrorCode.TemporarilyUnavailable, AuthorizeError, 'authorization request');
+  Assert.AreEqual(2, FStores.Pending.Count);
+end;
+
+procedure TAuthorizationServerTests.ExpiredSignInsMakeRoomForNewOnes;
+begin
+  FSettings.MaxPendingSignIns := 2;
+  BuildServer;
+  FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+  FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+  FClock.AdvanceSeconds(FSettings.PendingSeconds + 1);
+
+  const ErrorCode = ErrorCodeOfPortalLogin;
+
+  Assert.IsEmpty(ErrorCode);
+  Assert.AreEqual(1, FStores.Pending.Count, 'only the new sign-in is left');
+end;
+
+procedure TAuthorizationServerTests.PendingSignInsAreNotLimitedWithoutLimit;
+begin
+  FSettings.MaxPendingSignIns := 0;
+  BuildServer;
+  FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+  FServer.BeginLogin(ProviderName, TLoginPurpose.Portal);
+
+  const ErrorCode = ErrorCodeOfPortalLogin;
+
+  Assert.IsEmpty(ErrorCode);
+  Assert.AreEqual(3, FStores.Pending.Count);
+end;
+
 procedure TAuthorizationServerTests.OtherScopeIsInvalidScope;
 begin
   var Request := AuthorizeRequest(ResourceA);
@@ -543,6 +723,78 @@ begin
   Assert.AreEqual(TOAuthErrorCode.InvalidGrant, ReuseError, 'reused token');
   Assert.AreEqual(TOAuthErrorCode.InvalidGrant, NewestError, 'newest refresh token after reuse');
   Assert.IsFalse(IsTokenKnown(Second.AccessToken), 'newest access token after reuse');
+end;
+
+procedure TAuthorizationServerTests.RefreshKeepsWorkingWithinTheGrantLifetime;
+begin
+  var Tokens := ObtainTokens(ResourceA);
+
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+
+  Assert.IsTrue(IsTokenKnown(Tokens.AccessToken));
+  Assert.AreEqual(FSettings.AccessTokenSeconds, Tokens.ExpiresIn);
+end;
+
+procedure TAuthorizationServerTests.GrantEndsAfterItsLifetimeHoweverOftenItIsRefreshed;
+begin
+  var Tokens := ObtainTokens(ResourceA);
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  const DaysLeft = FSettings.GrantLifetimeDays - (3 * RefreshIntervalDays);
+
+  const ErrorCode = ErrorCodeOf(
+    procedure
+    begin
+      RefreshAfterDays(Tokens, DaysLeft);
+    end);
+
+  Assert.AreEqual(TOAuthErrorCode.InvalidGrant, ErrorCode);
+  Assert.IsFalse(IsTokenKnown(Tokens.AccessToken), 'access token after the grant ended');
+end;
+
+procedure TAuthorizationServerTests.AccessTokenDoesNotOutliveTheGrant;
+begin
+  const SecondsBeforeTheEnd = 600;
+  FSettings.GrantLifetimeDays := 1;
+  BuildServer;
+  const First = ObtainTokens(ResourceA);
+  FClock.AdvanceSeconds(SecondsPerDay - SecondsBeforeTheEnd);
+
+  const Second = FServer.ExchangeToken(RefreshRequest(First.RefreshToken));
+
+  Assert.AreEqual(SecondsBeforeTheEnd, Second.ExpiresIn);
+  FClock.AdvanceSeconds(SecondsBeforeTheEnd);
+  Assert.IsFalse(IsTokenKnown(Second.AccessToken), 'access token at the end of the grant');
+  Assert.IsFalse(IsTokenKnown(Second.RefreshToken), 'refresh token at the end of the grant');
+end;
+
+procedure TAuthorizationServerTests.GrantWithoutLifetimeKeepsRefreshing;
+begin
+  FSettings.GrantLifetimeDays := 0;
+  BuildServer;
+  var Tokens := ObtainTokens(ResourceA);
+
+  for var Refresh := 1 to 5 do
+  begin
+    Tokens := RefreshAfterDays(Tokens, RefreshIntervalDays);
+  end;
+
+  Assert.IsTrue(IsTokenKnown(Tokens.AccessToken));
+end;
+
+procedure TAuthorizationServerTests.RefreshedGrantKeepsItsAuthorizationTime;
+begin
+  const AuthorizedAtUtc = FClock.NowUtc;
+  const First = ObtainTokens(ResourceA);
+
+  const Second = RefreshAfterDays(First, RefreshIntervalDays);
+
+  var Issued: TIssuedToken;
+  Assert.IsTrue(FStores.Tokens.TryGet(TTokenHash.Of(Second.RefreshToken), Issued));
+  Assert.AreEqual<TDateTime>(AuthorizedAtUtc, Issued.CreatedAtUtc);
 end;
 
 procedure TAuthorizationServerTests.AccessTokenIsNotAcceptedAsRefreshToken;

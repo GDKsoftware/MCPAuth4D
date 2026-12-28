@@ -40,12 +40,14 @@ type
     procedure GuardRedirectUri(const Client: TOAuthClient; const RedirectUri: string);
     procedure GuardResponseType(const ResponseType: string);
     procedure GuardCodeChallenge(const Challenge, Method: string);
+    procedure GuardState(const State: string);
     procedure GuardScope(const Scope: string);
     function GetResource(const ResourceUri: string): TResourceDefinition;
     function AuthorizePending(const Request: TAuthorizeRequest): TPendingAuthorization;
     function LoginProviderFor(const Resource: TResourceDefinition): IUpstreamProvider;
     function GetProvider(const Name: string): IUpstreamProvider;
     function StartUpstreamLogin(const Pending: TPendingAuthorization; const Provider: IUpstreamProvider): TAuthorizeStart;
+    procedure GuardPendingCapacity;
     function CallbackUri(const Provider: IUpstreamProvider): string;
     function PendingExpiry: TDateTime;
     function AwaitConsent(const Pending: TPendingAuthorization): string;
@@ -67,6 +69,7 @@ type
     procedure RejectRefreshToken(const Hash: string);
     procedure GuardResource(const RequestedResource, GrantedResource: string);
     function IssueTokens(const Template: TIssuedToken): TTokenResponse;
+    function LimitToGrantLifetime(const Grant: TIssuedToken; const ExpiresAtUtc: TDateTime): TDateTime;
     function SaveNewToken(const Template: TIssuedToken; const Kind: TTokenKind; const ExpiresAtUtc: TDateTime): string;
 
   public
@@ -99,6 +102,7 @@ implementation
 uses
   System.SysUtils,
   System.DateUtils,
+  System.Math,
   System.Net.URLClient,
   MCPAuth.Secret.Hash,
   MCPAuth.OAuth.Errors,
@@ -211,6 +215,7 @@ begin
 
   GuardResponseType(Request.ResponseType);
   GuardCodeChallenge(Request.CodeChallenge, Request.CodeChallengeMethod);
+  GuardState(Request.State);
   GuardScope(Request.Scope);
 
   Result := GetResource(Request.Resource);
@@ -243,9 +248,20 @@ end;
 
 procedure TAuthorizationServer.GuardCodeChallenge(const Challenge, Method: string);
 begin
-  const IsS256 = (Method = S256Method);
-  if Challenge.IsEmpty or not IsS256 then
+  const IsS256Challenge = ((Method = S256Method) and TPkce.IsChallenge(Challenge));
+  if not IsS256Challenge then
     raise EOAuthError.Create(TOAuthErrorCode.InvalidRequest, 'A code_challenge with code_challenge_method "S256" is required');
+end;
+
+procedure TAuthorizationServer.GuardState(const State: string);
+begin
+  // The state is stored until the sign-in completes, for a request that no user has signed in for yet.
+  const IsTooLong = ((FSettings.MaxStateLength > 0) and (State.Length > FSettings.MaxStateLength));
+  if not IsTooLong then
+    Exit;
+
+  const Description = Format('The state parameter may hold at most %d characters', [FSettings.MaxStateLength]);
+  raise EOAuthError.Create(TOAuthErrorCode.InvalidRequest, Description);
 end;
 
 procedure TAuthorizationServer.GuardScope(const Scope: string);
@@ -303,6 +319,8 @@ end;
 
 function TAuthorizationServer.StartUpstreamLogin(const Pending: TPendingAuthorization; const Provider: IUpstreamProvider): TAuthorizeStart;
 begin
+  GuardPendingCapacity;
+
   const State = FTokens.NewToken;
   const Verifier = TPkce.NewVerifier;
   const BrowserBinding = FTokens.NewToken;
@@ -319,6 +337,23 @@ begin
   Result.PendingId      := Stored.Id;
   Result.UpstreamUrl    := Provider.AuthorizationUrl(State, Challenge, CallbackUri(Provider));
   Result.BrowserBinding := BrowserBinding;
+end;
+
+procedure TAuthorizationServer.GuardPendingCapacity;
+begin
+  // Anyone can start a sign-in, so the entries that wait for a callback are bounded. Concurrent starts may
+  // pass the limit by a few entries.
+  const HasLimit = (FSettings.MaxPendingSignIns > 0);
+  const HasRoom = (not HasLimit or (FStores.Pending.Count < FSettings.MaxPendingSignIns));
+  if HasRoom then
+    Exit;
+
+  // Expired entries otherwise stay until the next maintenance run.
+  FStores.Pending.DeleteExpired(FClock.NowUtc);
+
+  const IsFull = (FStores.Pending.Count >= FSettings.MaxPendingSignIns);
+  if IsFull then
+    raise EOAuthError.Create(TOAuthErrorCode.TemporarilyUnavailable, 'Too many sign-ins are in progress. Try again in a few minutes.');
 end;
 
 function TAuthorizationServer.CallbackUri(const Provider: IUpstreamProvider): string;
@@ -556,11 +591,12 @@ begin
   GuardResource(Request.Resource, Grant.Resource);
 
   var Template := Default(TIssuedToken);
-  Template.FamilyId := NewFamilyId;
-  Template.UserId   := Grant.UserId;
-  Template.ClientId := Grant.ClientId;
-  Template.Scope    := Grant.Scope;
-  Template.Resource := Grant.Resource;
+  Template.FamilyId     := NewFamilyId;
+  Template.UserId       := Grant.UserId;
+  Template.ClientId     := Grant.ClientId;
+  Template.Scope        := Grant.Scope;
+  Template.Resource     := Grant.Resource;
+  Template.CreatedAtUtc := FClock.NowUtc;
 
   Result := IssueTokens(Template);
 end;
@@ -616,15 +652,26 @@ end;
 function TAuthorizationServer.IssueTokens(const Template: TIssuedToken): TTokenResponse;
 begin
   const NowUtc = FClock.NowUtc;
-  const AccessExpiry = IncSecond(NowUtc, FSettings.AccessTokenSeconds);
-  const RefreshExpiry = IncDay(NowUtc, FSettings.RefreshTokenDays);
+  const AccessExpiry = LimitToGrantLifetime(Template, IncSecond(NowUtc, FSettings.AccessTokenSeconds));
+  const RefreshExpiry = LimitToGrantLifetime(Template, IncDay(NowUtc, FSettings.RefreshTokenDays));
 
   Result := Default(TTokenResponse);
   Result.AccessToken  := SaveNewToken(Template, TTokenKind.Access, AccessExpiry);
   Result.RefreshToken := SaveNewToken(Template, TTokenKind.Refresh, RefreshExpiry);
   Result.TokenType    := BearerTokenType;
-  Result.ExpiresIn    := FSettings.AccessTokenSeconds;
+  Result.ExpiresIn    := SecondsBetween(AccessExpiry, NowUtc);
   Result.Scope        := Template.Scope;
+end;
+
+function TAuthorizationServer.LimitToGrantLifetime(const Grant: TIssuedToken; const ExpiresAtUtc: TDateTime): TDateTime;
+begin
+  const HasLimit = (FSettings.GrantLifetimeDays > 0);
+  if not HasLimit then
+    Exit(ExpiresAtUtc);
+
+  // No token outlives the grant, so the last refresh token ends the family.
+  const GrantEndUtc = IncDay(Grant.CreatedAtUtc, FSettings.GrantLifetimeDays);
+  Result := Min(ExpiresAtUtc, GrantEndUtc);
 end;
 
 function TAuthorizationServer.SaveNewToken(const Template: TIssuedToken; const Kind: TTokenKind; const ExpiresAtUtc: TDateTime): string;
@@ -635,7 +682,6 @@ begin
   Token.Hash         := TTokenHash.Of(Result);
   Token.Kind         := Kind;
   Token.Consumed     := False;
-  Token.CreatedAtUtc := FClock.NowUtc;
   Token.ExpiresAtUtc := ExpiresAtUtc;
   FStores.Tokens.Save(Token);
 end;

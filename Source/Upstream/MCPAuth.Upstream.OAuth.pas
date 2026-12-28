@@ -23,12 +23,12 @@ type
 
     function AuthorizationParameters(const State, CodeChallenge, RedirectUri: string): TArray<TPair<string, string>>;
     function ScopeText: string;
-    function RefreshScopeText(const GrantedScopes: TArray<string>): string;
-    function RequestTokens(const Fields: TArray<TPair<string, string>>; const IncludesIdentity: Boolean): TUpstreamTokens;
+    function RefreshScopeText(const Scopes: TArray<string>): string;
+    function RequestTokens(const Fields: TArray<TPair<string, string>>; const RequestedScope: string; const IncludesIdentity: Boolean): TUpstreamTokens;
     procedure GuardSuccess(const Response: TUpstreamHttpResponse);
     function ErrorCode(const Body: string): string;
     function IsSafeErrorCode(const Code: string): Boolean;
-    function ParseTokenResponse(const Body: string; const IncludesIdentity: Boolean): TUpstreamTokens;
+    function ParseTokenResponse(const Body, RequestedScope: string; const IncludesIdentity: Boolean): TUpstreamTokens;
     function ParseObject(const Body: string): TJSONObject;
     function ExpiresAtUtc(const Response: TJSONObject): TDateTime;
     function IdentityFromIdToken(const Response: TJSONObject): TUpstreamIdentity;
@@ -121,36 +121,34 @@ end;
 
 function TOAuthUpstreamProvider.ExchangeCode(const Code, CodeVerifier, RedirectUri: string): TUpstreamTokens;
 begin
+  const RequestedScope = ScopeText;
   const Fields: TArray<TPair<string, string>> = [
     TPair<string, string>.Create('grant_type', 'authorization_code'),
     TPair<string, string>.Create('code', Code),
     TPair<string, string>.Create('redirect_uri', RedirectUri),
     TPair<string, string>.Create('code_verifier', CodeVerifier),
-    TPair<string, string>.Create('scope', ScopeText)
+    TPair<string, string>.Create('scope', RequestedScope)
   ];
 
-  Result := RequestTokens(Fields, True);
+  Result := RequestTokens(Fields, RequestedScope, True);
 end;
 
 function TOAuthUpstreamProvider.Refresh(const RefreshToken: string; const Scopes: TArray<string>): TUpstreamTokens;
 begin
+  const RequestedScope = RefreshScopeText(Scopes);
   const Fields: TArray<TPair<string, string>> = [
     TPair<string, string>.Create('grant_type', 'refresh_token'),
     TPair<string, string>.Create('refresh_token', RefreshToken),
-    TPair<string, string>.Create('scope', RefreshScopeText(Scopes))
+    TPair<string, string>.Create('scope', RequestedScope)
   ];
 
-  Result := RequestTokens(Fields, False);
+  Result := RequestTokens(Fields, RequestedScope, False);
 end;
 
-function TOAuthUpstreamProvider.RefreshScopeText(const GrantedScopes: TArray<string>): string;
+function TOAuthUpstreamProvider.RefreshScopeText(const Scopes: TArray<string>): string;
 begin
-  // Asking for a scope the account never consented to fails the whole refresh (invalid_grant), so a refresh
-  // asks for the granted scopes only. Sign-in scopes are often left out of a token response and are added back.
-  if Length(GrantedScopes) = 0 then
-    Exit(ScopeText);
-
-  var Requested := GrantedScopes;
+  // The configured sign-in scopes are part of every refresh, so a caller that needs no other scope still asks for a token.
+  var Requested := Scopes;
   for var Configured in FSettings.Scopes do
   begin
     const IsSignInScope = MatchText(Configured, SignInScopes);
@@ -162,14 +160,14 @@ begin
   Result := string.Join(' ', Requested);
 end;
 
-function TOAuthUpstreamProvider.RequestTokens(const Fields: TArray<TPair<string, string>>; const IncludesIdentity: Boolean): TUpstreamTokens;
+function TOAuthUpstreamProvider.RequestTokens(const Fields: TArray<TPair<string, string>>; const RequestedScope: string; const IncludesIdentity: Boolean): TUpstreamTokens;
 begin
   const AuthenticatedFields = FCredential.WithCredential(FSettings.TokenUrl, Fields);
 
   const Response = FHttp.PostForm(FSettings.TokenUrl, AuthenticatedFields);
   GuardSuccess(Response);
 
-  Result := ParseTokenResponse(Response.Body, IncludesIdentity);
+  Result := ParseTokenResponse(Response.Body, RequestedScope, IncludesIdentity);
 end;
 
 procedure TOAuthUpstreamProvider.GuardSuccess(const Response: TUpstreamHttpResponse);
@@ -219,7 +217,7 @@ begin
   Result := True;
 end;
 
-function TOAuthUpstreamProvider.ParseTokenResponse(const Body: string; const IncludesIdentity: Boolean): TUpstreamTokens;
+function TOAuthUpstreamProvider.ParseTokenResponse(const Body, RequestedScope: string; const IncludesIdentity: Boolean): TUpstreamTokens;
 begin
   const Response = ParseObject(Body);
   try
@@ -234,7 +232,7 @@ begin
     // RFC 6749 5.1: an omitted scope equals the requested scope.
     const HasScope = Response.TryGetValue<string>('scope', Result.Scope);
     if not HasScope then
-      Result.Scope := ScopeText;
+      Result.Scope := RequestedScope;
 
     Result.ExpiresAtUtc := ExpiresAtUtc(Response);
     Result.Identity     := Default(TUpstreamIdentity);

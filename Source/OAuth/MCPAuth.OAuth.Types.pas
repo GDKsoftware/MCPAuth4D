@@ -51,7 +51,7 @@ type
     Scope: string;
     Resource: string;
     Consumed: Boolean;
-    CreatedAtUtc: TDateTime;
+    CreatedAtUtc: TDateTime;             // when the grant was authorized; every token of the family carries the same value
     ExpiresAtUtc: TDateTime;
   end;
 

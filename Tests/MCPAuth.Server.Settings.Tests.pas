@@ -41,6 +41,15 @@ type
     procedure InvalidPortRaisesWithoutTheValue;
 
     [Test]
+    [TestCase('Grant lifetime', 'MCPAUTH_GRANT_DAYS')]
+    [TestCase('Pending sign-ins', 'MCPAUTH_MAX_PENDING_SIGNINS')]
+    [TestCase('State length', 'MCPAUTH_MAX_STATE_LENGTH')]
+    procedure NegativeLimitRaisesWithoutTheValue(const Name: string);
+
+    [Test]
+    procedure ZeroSwitchesALimitOff;
+
+    [Test]
     procedure UnknownStoreRaisesWithoutTheValue;
 
     [Test]
@@ -115,6 +124,9 @@ begin
   FVariables['MCPAUTH_MICROSOFT_CLIENT_ID']     := 'client-id';
   FVariables['MCPAUTH_MICROSOFT_CLIENT_SECRET'] := 'client-secret';
   FVariables['MCPAUTH_ALLOW_HTTP_RESOURCES']    := '1';
+  FVariables['MCPAUTH_GRANT_DAYS']              := '30';
+  FVariables['MCPAUTH_MAX_PENDING_SIGNINS']     := '500';
+  FVariables['MCPAUTH_MAX_STATE_LENGTH']        := '2048';
 
   const Settings = Load;
 
@@ -134,6 +146,9 @@ begin
   Assert.IsTrue(Settings.IsMicrosoftActive);
   Assert.IsFalse(Settings.UsesMicrosoftCertificate);
   Assert.IsTrue(Settings.AllowHttpResources);
+  Assert.AreEqual(30, Settings.GrantLifetimeDays);
+  Assert.AreEqual(500, Settings.MaxPendingSignIns);
+  Assert.AreEqual(2048, Settings.MaxStateLength);
   Assert.IsNotNull(Settings.KeyRing);
   Assert.AreEqual(0, Integer(Length(Settings.Warnings)));
 end;
@@ -152,6 +167,9 @@ begin
   Assert.AreEqual(TPath.Combine(ExecutableFolder, 'migrations'), Settings.MigrationsPath);
   Assert.IsFalse(Settings.IsMicrosoftActive);
   Assert.IsFalse(Settings.AllowHttpResources);
+  Assert.AreEqual(90, Settings.GrantLifetimeDays);
+  Assert.AreEqual(20000, Settings.MaxPendingSignIns);
+  Assert.AreEqual(1024, Settings.MaxStateLength);
 end;
 
 procedure TServerSettingsTests.MissingIssuerRaisesWithNameOnly;
@@ -189,6 +207,29 @@ begin
 
   Assert.Contains(Message, 'MCPAUTH_PUBLIC_PORT');
   Assert.DoesNotContain(Message, 'port-secret-value');
+end;
+
+procedure TServerSettingsTests.NegativeLimitRaisesWithoutTheValue(const Name: string);
+begin
+  FVariables[Name] := '-12345';
+
+  const Message = MessageOfFailedLoad;
+
+  Assert.Contains(Message, Name);
+  Assert.DoesNotContain(Message, '12345');
+end;
+
+procedure TServerSettingsTests.ZeroSwitchesALimitOff;
+begin
+  FVariables['MCPAUTH_GRANT_DAYS']          := '0';
+  FVariables['MCPAUTH_MAX_PENDING_SIGNINS'] := '0';
+  FVariables['MCPAUTH_MAX_STATE_LENGTH']    := '0';
+
+  const Settings = Load;
+
+  Assert.AreEqual(0, Settings.GrantLifetimeDays);
+  Assert.AreEqual(0, Settings.MaxPendingSignIns);
+  Assert.AreEqual(0, Settings.MaxStateLength);
 end;
 
 procedure TServerSettingsTests.UnknownStoreRaisesWithoutTheValue;

@@ -36,6 +36,17 @@ type
 
     [Test]
     procedure NewVerifiersDiffer;
+
+    [Test]
+    procedure ChallengeOfAVerifierIsAChallenge;
+
+    [Test]
+    [TestCase('One character short', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c')]
+    [TestCase('One character long', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cMM')]
+    [TestCase('Padded base64', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c=')]
+    [TestCase('Standard base64 alphabet', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw+cM')]
+    [TestCase('Empty', '')]
+    procedure OtherTextIsNoChallenge(const Value: string);
   end;
 
 implementation
@@ -113,6 +124,19 @@ begin
   const Second = TPkce.NewVerifier;
 
   Assert.AreNotEqual(First, Second);
+end;
+
+procedure TPkceTests.ChallengeOfAVerifierIsAChallenge;
+begin
+  const Challenge = TPkce.ChallengeOf(TPkce.NewVerifier);
+
+  Assert.IsTrue(TPkce.IsChallenge(Challenge));
+  Assert.IsTrue(TPkce.IsChallenge(Rfc7636Challenge));
+end;
+
+procedure TPkceTests.OtherTextIsNoChallenge(const Value: string);
+begin
+  Assert.IsFalse(TPkce.IsChallenge(Value));
 end;
 
 end.

@@ -23,7 +23,8 @@ type
     FPolicy: IAccessPolicy;
     FProviders: IUpstreamProviders;
     FClock: IClock;
-    FTokenCache: IDictionary<string, TUpstreamAccessToken>;
+    // Per account of a user, one access token for each set of scopes a resource asks for.
+    FTokenCache: IDictionary<string, IDictionary<string, TUpstreamAccessToken>>;
     FCacheLock: TCriticalSection;
     FAccountLocks: IDictionary<string, TCriticalSection>;
     FAccountLocksLock: TCriticalSection;
@@ -31,6 +32,8 @@ type
     class function NewUserId: string; static;
     class function RefreshTokenContext(const UserId: string; const Key: TAccountKey): string; static;
     class function IdentityLockName(const Key: TAccountKey): string; static;
+    class function ScopeSetName(const Scopes: TArray<string>): string; static;
+    class function MergeGrantedScopes(const GrantedScopes: string; const RequestedScopes: TArray<string>; const ReturnedScopes: string): string; static;
 
     function ResolveOrCreateUserLocked(const Tokens: TUpstreamTokens): TAuthUser;
     function SignInKnownIdentity(const Existing: TLoginIdentity; const Identity: TUpstreamIdentity): TAuthUser;
@@ -45,13 +48,14 @@ type
     function FindOwnAccount(const UserId: string; const Key: TAccountKey): TLinkedAccount;
     procedure GuardNotMarkedForReconnect(const Account: TLinkedAccount);
     procedure GuardScopesGranted(const Account: TLinkedAccount; const RequiredScopes: TArray<string>);
-    function TryGetCachedToken(const Context: string; out Token: TUpstreamAccessToken): Boolean;
-    procedure StoreCachedToken(const Context: string; const Token: TUpstreamAccessToken);
-    procedure RemoveCachedToken(const Context: string);
-    function RefreshAccessToken(const Account: TLinkedAccount; const Context: string): TUpstreamAccessToken;
-    function RequestUpstreamTokens(const Account: TLinkedAccount; const RefreshToken: string): TUpstreamTokens;
+    function TryGetCachedToken(const Context, ScopeSet: string; out Token: TUpstreamAccessToken): Boolean;
+    procedure StoreCachedToken(const Context, ScopeSet: string; const Token: TUpstreamAccessToken);
+    procedure RemoveCachedTokens(const Context: string);
+    function RefreshAccessToken(const Account: TLinkedAccount; const Context: string; const Scopes: TArray<string>): TUpstreamAccessToken;
+    function RequestUpstreamTokens(const Account: TLinkedAccount; const RefreshToken: string; const Scopes: TArray<string>): TUpstreamTokens;
     procedure MarkNeedsReconnect(const Account: TLinkedAccount; const Context: string);
-    procedure StoreRefreshedAccount(const Account: TLinkedAccount; const Context, CurrentRefreshToken: string; const Tokens: TUpstreamTokens);
+    function IsLoginIdentity(const Account: TLinkedAccount): Boolean;
+    procedure StoreRefreshedAccount(const Account: TLinkedAccount; const Context, CurrentRefreshToken: string; const RequestedScopes: TArray<string>; const Tokens: TUpstreamTokens);
 
   public
     constructor Create(const Users: IUserRepository; const Identities: ILoginIdentityRepository; const Accounts: ILinkedAccountRepository; const Protector: ISecretProtector; const Policy: IAccessPolicy; const Providers: IUpstreamProviders; const Clock: IClock);
@@ -79,6 +83,7 @@ const
   ReasonMissingScopes = 'missing_scopes';
   AlwaysGrantedScopes: array[0..3] of string = ('openid', 'profile', 'offline_access', 'email');
   IdentityLockFormat = 'identity|%s';
+  ScopeSeparator = ' ';
 
 { TLinkedAccounts }
 
@@ -100,6 +105,48 @@ begin
   Result := Format(IdentityLockFormat, [Key.Value]);
 end;
 
+class function TLinkedAccounts.ScopeSetName(const Scopes: TArray<string>): string;
+begin
+  const Names = TCollections.CreateSet<string>;
+  for var Scope in Scopes do
+  begin
+    Names.Add(Scope.ToLowerInvariant);
+  end;
+
+  const OrderedNames = Names.Ordered.ToArray;
+  Result := string.Join(ScopeSeparator, OrderedNames);
+end;
+
+class function TLinkedAccounts.MergeGrantedScopes(const GrantedScopes: string; const RequestedScopes: TArray<string>; const ReturnedScopes: string): string;
+begin
+  // A response without a scope says nothing about the grant.
+  if ReturnedScopes.Trim.IsEmpty then
+    Exit(GrantedScopes);
+
+  const Returned = ReturnedScopes.Split([ScopeSeparator], TStringSplitOptions.ExcludeEmpty);
+  const Granted = GrantedScopes.Split([ScopeSeparator], TStringSplitOptions.ExcludeEmpty);
+  var Merged: TArray<string> := [];
+
+  // The response only covers the requested scopes: one of them that it leaves out is gone from the grant,
+  // a scope that was not requested stays granted.
+  for var Scope in Granted do
+  begin
+    const IsAlwaysGranted = MatchText(Scope, AlwaysGrantedScopes);
+    const IsWithdrawn = (MatchText(Scope, RequestedScopes) and not MatchText(Scope, Returned) and not IsAlwaysGranted);
+    if not IsWithdrawn then
+      Merged := Merged + [Scope];
+  end;
+
+  for var Scope in Returned do
+  begin
+    const IsKnown = MatchText(Scope, Merged);
+    if not IsKnown then
+      Merged := Merged + [Scope];
+  end;
+
+  Result := string.Join(ScopeSeparator, Merged);
+end;
+
 constructor TLinkedAccounts.Create(const Users: IUserRepository; const Identities: ILoginIdentityRepository; const Accounts: ILinkedAccountRepository; const Protector: ISecretProtector; const Policy: IAccessPolicy; const Providers: IUpstreamProviders; const Clock: IClock);
 begin
   inherited Create;
@@ -111,7 +158,7 @@ begin
   FPolicy := Policy;
   FProviders := Providers;
   FClock := Clock;
-  FTokenCache := TCollections.CreateDictionary<string, TUpstreamAccessToken>;
+  FTokenCache := TCollections.CreateDictionary<string, IDictionary<string, TUpstreamAccessToken>>;
   FCacheLock := TCriticalSection.Create;
   FAccountLocks := TCollections.CreateDictionary<string, TCriticalSection>([doOwnsValues]);
   FAccountLocksLock := TCriticalSection.Create;
@@ -210,24 +257,26 @@ end;
 function TLinkedAccounts.GetAccessToken(const UserId: string; const Key: TAccountKey; const RequiredScopes: TArray<string>): TUpstreamAccessToken;
 begin
   const Context = RefreshTokenContext(UserId, Key);
+  const ScopeSet = ScopeSetName(RequiredScopes);
 
   const Account = FindOwnAccount(UserId, Key);
   GuardNotMarkedForReconnect(Account);
   GuardScopesGranted(Account, RequiredScopes);
-  if TryGetCachedToken(Context, Result) then
+  if TryGetCachedToken(Context, ScopeSet, Result) then
     Exit;
 
   const AccountLock = LockFor(Context);
   AccountLock.Enter;
   try
     // A concurrent caller may have refreshed while this one waited for the lock.
-    if TryGetCachedToken(Context, Result) then
+    if TryGetCachedToken(Context, ScopeSet, Result) then
       Exit;
 
     // Read again: the account may have changed or been removed in the meantime.
     const CurrentAccount = FindOwnAccount(UserId, Key);
     GuardNotMarkedForReconnect(CurrentAccount);
-    Result := RefreshAccessToken(CurrentAccount, Context);
+    GuardScopesGranted(CurrentAccount, RequiredScopes);
+    Result := RefreshAccessToken(CurrentAccount, Context, RequiredScopes);
   finally
     AccountLock.Leave;
   end;
@@ -243,7 +292,7 @@ begin
     FindOwnAccount(UserId, Key);
 
     FAccounts.Delete(UserId, Key);
-    RemoveCachedToken(Context);
+    RemoveCachedTokens(Context);
   finally
     AccountLock.Leave;
   end;
@@ -347,7 +396,7 @@ end;
 
 procedure TLinkedAccounts.GuardScopesGranted(const Account: TLinkedAccount; const RequiredScopes: TArray<string>);
 begin
-  const Granted = Account.GrantedScopes.ToLowerInvariant.Split([' '], TStringSplitOptions.ExcludeEmpty);
+  const Granted = Account.GrantedScopes.ToLowerInvariant.Split([ScopeSeparator], TStringSplitOptions.ExcludeEmpty);
 
   for var Scope in RequiredScopes do
   begin
@@ -359,28 +408,38 @@ begin
   end;
 end;
 
-function TLinkedAccounts.TryGetCachedToken(const Context: string; out Token: TUpstreamAccessToken): Boolean;
+function TLinkedAccounts.TryGetCachedToken(const Context, ScopeSet: string; out Token: TUpstreamAccessToken): Boolean;
 begin
   FCacheLock.Enter;
   try
+    var AccountTokens: IDictionary<string, TUpstreamAccessToken>;
+    const IsCached = (FTokenCache.TryGetValue(Context, AccountTokens) and AccountTokens.TryGetValue(ScopeSet, Token));
     const ValidUntilUtc = IncSecond(FClock.NowUtc, ExpiryMarginSeconds);
-    Result := (FTokenCache.TryGetValue(Context, Token) and (Token.ExpiresAtUtc > ValidUntilUtc));
+
+    Result := (IsCached and (Token.ExpiresAtUtc > ValidUntilUtc));
   finally
     FCacheLock.Leave;
   end;
 end;
 
-procedure TLinkedAccounts.StoreCachedToken(const Context: string; const Token: TUpstreamAccessToken);
+procedure TLinkedAccounts.StoreCachedToken(const Context, ScopeSet: string; const Token: TUpstreamAccessToken);
 begin
   FCacheLock.Enter;
   try
-    FTokenCache[Context] := Token;
+    var AccountTokens: IDictionary<string, TUpstreamAccessToken>;
+    if not FTokenCache.TryGetValue(Context, AccountTokens) then
+    begin
+      AccountTokens := TCollections.CreateDictionary<string, TUpstreamAccessToken>;
+      FTokenCache.Add(Context, AccountTokens);
+    end;
+
+    AccountTokens[ScopeSet] := Token;
   finally
     FCacheLock.Leave;
   end;
 end;
 
-procedure TLinkedAccounts.RemoveCachedToken(const Context: string);
+procedure TLinkedAccounts.RemoveCachedTokens(const Context: string);
 begin
   FCacheLock.Enter;
   try
@@ -390,36 +449,38 @@ begin
   end;
 end;
 
-function TLinkedAccounts.RefreshAccessToken(const Account: TLinkedAccount; const Context: string): TUpstreamAccessToken;
+function TLinkedAccounts.RefreshAccessToken(const Account: TLinkedAccount; const Context: string; const Scopes: TArray<string>): TUpstreamAccessToken;
 begin
   const CurrentRefreshToken = FProtector.Unprotect(Account.ProtectedRefreshToken, Context);
 
   var Tokens: TUpstreamTokens;
   try
-    Tokens := RequestUpstreamTokens(Account, CurrentRefreshToken);
+    Tokens := RequestUpstreamTokens(Account, CurrentRefreshToken, Scopes);
   except
     on EUpstreamGrantRevoked do
     begin
       MarkNeedsReconnect(Account, Context);
+      if IsLoginIdentity(Account) then
+        raise ELoginIdentityRevoked.Create(ReasonRevoked);
+
       raise ELinkedAccountNeedsReconnect.Create(ReasonRevoked);
     end;
   end;
 
-  StoreRefreshedAccount(Account, Context, CurrentRefreshToken, Tokens);
+  StoreRefreshedAccount(Account, Context, CurrentRefreshToken, Scopes, Tokens);
 
   Result.AccessToken := Tokens.AccessToken;
   Result.ExpiresAtUtc := Tokens.ExpiresAtUtc;
-  StoreCachedToken(Context, Result);
+  StoreCachedToken(Context, ScopeSetName(Scopes), Result);
 end;
 
-function TLinkedAccounts.RequestUpstreamTokens(const Account: TLinkedAccount; const RefreshToken: string): TUpstreamTokens;
+function TLinkedAccounts.RequestUpstreamTokens(const Account: TLinkedAccount; const RefreshToken: string; const Scopes: TArray<string>): TUpstreamTokens;
 begin
   var Provider: IUpstreamProvider;
   if not FProviders.TryGet(Account.Key.Provider, Provider) then
     raise EUpstreamError.Create('The upstream provider of the account is not registered');
 
-  const GrantedScopes = Account.GrantedScopes.Split([' '], TStringSplitOptions.ExcludeEmpty);
-  Result := Provider.Refresh(RefreshToken, GrantedScopes);
+  Result := Provider.Refresh(RefreshToken, Scopes);
 end;
 
 procedure TLinkedAccounts.MarkNeedsReconnect(const Account: TLinkedAccount; const Context: string);
@@ -429,24 +490,32 @@ begin
   Marked.UpdatedAtUtc := FClock.NowUtc;
   FAccounts.Save(Marked);
 
-  RemoveCachedToken(Context);
+  RemoveCachedTokens(Context);
 end;
 
-procedure TLinkedAccounts.StoreRefreshedAccount(const Account: TLinkedAccount; const Context, CurrentRefreshToken: string; const Tokens: TUpstreamTokens);
+function TLinkedAccounts.IsLoginIdentity(const Account: TLinkedAccount): Boolean;
+begin
+  var Identity: TLoginIdentity;
+  const IsKnownIdentity = FIdentities.TryFind(Account.Key, Identity);
+
+  Result := (IsKnownIdentity and (Identity.UserId = Account.UserId));
+end;
+
+procedure TLinkedAccounts.StoreRefreshedAccount(const Account: TLinkedAccount; const Context, CurrentRefreshToken: string; const RequestedScopes: TArray<string>; const Tokens: TUpstreamTokens);
 begin
   // A provider may leave out the refresh token; the current one then stays valid.
   const HasNewRefreshToken = not Tokens.RefreshToken.IsEmpty;
   const IsRewrapNeeded = FProtector.NeedsRewrap(Account.ProtectedRefreshToken);
 
-  // The response tells which scopes the grant still has; a scope an administrator removed then shows up as missing_scopes.
-  const HasChangedScopes = (not Tokens.Scope.IsEmpty and (Tokens.Scope <> Account.GrantedScopes));
+  // A scope an administrator removed from the grant then shows up as missing_scopes.
+  const GrantedScopes = MergeGrantedScopes(Account.GrantedScopes, RequestedScopes, Tokens.Scope);
+  const HasChangedScopes = (GrantedScopes <> Account.GrantedScopes);
   const IsStoreNeeded = (HasNewRefreshToken or IsRewrapNeeded or HasChangedScopes);
   if not IsStoreNeeded then
     Exit;
 
   var Updated := Account;
-  if HasChangedScopes then
-    Updated.GrantedScopes := Tokens.Scope;
+  Updated.GrantedScopes := GrantedScopes;
 
   if HasNewRefreshToken then
   begin

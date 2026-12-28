@@ -33,7 +33,8 @@ type
     FAccounts: ILinkedAccounts;
 
     function TokensFor(const ObjectId, RefreshToken: string): TUpstreamTokens;
-    function LinkAccount(const ObjectId, RefreshToken: string): TLinkedAccount;
+    function LinkAccount(const ObjectId, RefreshToken: string): TLinkedAccount; overload;
+    function LinkAccount(const ObjectId, RefreshToken, GrantedScopes: string): TLinkedAccount; overload;
     function KeyOf(const ObjectId: string): TAccountKey;
     function StoredRefreshToken(const UserId, ObjectId: string): string;
     procedure RunInThreads(const Work: TProc<Integer>);
@@ -70,7 +71,16 @@ type
     procedure NeedsReconnectOfOneUserLeavesTheOtherAlone;
 
     [Test]
-    procedure RefreshRequestsTheGrantedScopes;
+    procedure RefreshRequestsTheRequiredScopesOnly;
+
+    [Test]
+    procedure EachSetOfScopesGetsItsOwnToken;
+
+    [Test]
+    procedure SameScopesInOtherOrderAndCaseShareTheCachedToken;
+
+    [Test]
+    procedure RefreshForOneSetOfScopesKeepsTheOtherGrantedScopes;
 
     [Test]
     procedure RefreshStoresTheScopeOfTheResponse;
@@ -116,6 +126,12 @@ type
 
     [Test]
     procedure InvalidGrantMarksNeedsReconnect;
+
+    [Test]
+    procedure RevokedSignInAccountRaisesLoginIdentityRevoked;
+
+    [Test]
+    procedure RevokedLinkedAccountIsNoRevokedLoginIdentity;
 
     [Test]
     procedure NeedsReconnectRaisesWithoutUpstreamCall;
@@ -169,6 +185,7 @@ const
   KeyLength = 32;
   OldKeyId = 'k0';
   AccessTokenScopes = 'openid offline_access Mail.Read';
+  TwoResourceScopes = 'openid offline_access Mail.Read Files.Read';
   ThreadCount = 8;
 
 { TLinkedAccountsTests }
@@ -347,8 +364,13 @@ end;
 
 function TLinkedAccountsTests.LinkAccount(const ObjectId, RefreshToken: string): TLinkedAccount;
 begin
+  Result := LinkAccount(ObjectId, RefreshToken, AccessTokenScopes);
+end;
+
+function TLinkedAccountsTests.LinkAccount(const ObjectId, RefreshToken, GrantedScopes: string): TLinkedAccount;
+begin
   var Tokens := TokensFor(ObjectId, RefreshToken);
-  Tokens.Scope := AccessTokenScopes;
+  Tokens.Scope := GrantedScopes;
 
   const User = FAccounts.ResolveOrCreateUser(Tokens);
   FStores.LinkedAccounts.TryFind(User.Id, Tokens.Identity.Key, Result);
@@ -519,14 +541,58 @@ begin
   Assert.IsFalse(Stored.NeedsReconnect, 'B untouched');
 end;
 
-procedure TLinkedAccountsTests.RefreshRequestsTheGrantedScopes;
+procedure TLinkedAccountsTests.RefreshRequestsTheRequiredScopesOnly;
 begin
-  const Account = LinkAccount('object-1', 'refresh-1');
+  const Account = LinkAccount('object-1', 'refresh-1', TwoResourceScopes);
   SetUpstreamToken(3600, 'refresh-2');
 
   FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Mail.Read']);
 
-  Assert.AreEqual(AccessTokenScopes, string.Join(' ', FProvider.LastRefreshScopes));
+  Assert.AreEqual('Mail.Read', string.Join(' ', FProvider.LastRefreshScopes));
+end;
+
+procedure TLinkedAccountsTests.EachSetOfScopesGetsItsOwnToken;
+begin
+  const Account = LinkAccount('object-1', 'refresh-1', TwoResourceScopes);
+  SetUpstreamToken(3600, 'refresh-2');
+  FProvider.Scope := TwoResourceScopes;
+
+  const MailToken = FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Mail.Read']);
+  const FilesToken = FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Files.Read']);
+
+  Assert.AreEqual(2, FProvider.RefreshCount, 'one refresh per set of scopes');
+  Assert.AreEqual('Files.Read', string.Join(' ', FProvider.LastRefreshScopes));
+  Assert.AreNotEqual(MailToken.AccessToken, FilesToken.AccessToken);
+end;
+
+procedure TLinkedAccountsTests.SameScopesInOtherOrderAndCaseShareTheCachedToken;
+begin
+  const Account = LinkAccount('object-1', 'refresh-1', TwoResourceScopes);
+  SetUpstreamToken(3600, 'refresh-2');
+  FProvider.Scope := TwoResourceScopes;
+
+  const First = FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Mail.Read', 'Files.Read']);
+  const Second = FAccounts.GetAccessToken(Account.UserId, Account.Key, ['files.read', 'mail.read']);
+
+  Assert.AreEqual(1, FProvider.RefreshCount, 'still cached');
+  Assert.AreEqual(First.AccessToken, Second.AccessToken);
+end;
+
+procedure TLinkedAccountsTests.RefreshForOneSetOfScopesKeepsTheOtherGrantedScopes;
+begin
+  const Account = LinkAccount('object-1', 'refresh-1', TwoResourceScopes);
+  SetUpstreamToken(3600, 'refresh-2');
+  FProvider.Scope := 'Mail.Read';
+
+  FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Mail.Read']);
+
+  var Stored: TLinkedAccount;
+  FStores.LinkedAccounts.TryFind(Account.UserId, Account.Key, Stored);
+  Assert.AreEqual(TwoResourceScopes, Stored.GrantedScopes, 'Files.Read was not asked for, so it stays granted');
+
+  FProvider.Scope := 'Files.Read';
+  const FilesToken = FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Files.Read']);
+  Assert.IsNotEmpty(FilesToken.AccessToken);
 end;
 
 procedure TLinkedAccountsTests.RefreshStoresTheScopeOfTheResponse;
@@ -655,6 +721,35 @@ begin
   var Stored: TLinkedAccount;
   FStores.LinkedAccounts.TryFind(Account.UserId, Account.Key, Stored);
   Assert.IsTrue(Stored.NeedsReconnect, 'NeedsReconnect stored');
+end;
+
+procedure TLinkedAccountsTests.RevokedSignInAccountRaisesLoginIdentityRevoked;
+begin
+  const Account = LinkAccount('object-1', 'refresh-1');
+  FProvider.IsRevoked := True;
+
+  Assert.WillRaise(
+    procedure
+    begin
+      FAccounts.GetAccessToken(Account.UserId, Account.Key, ['Mail.Read']);
+    end,
+    ELoginIdentityRevoked);
+end;
+
+procedure TLinkedAccountsTests.RevokedLinkedAccountIsNoRevokedLoginIdentity;
+begin
+  const User = SignInAndLink('object-1', 'object-2', 'refresh-2');
+  FProvider.IsRevoked := True;
+
+  var RaisedClass: TClass := nil;
+  try
+    FAccounts.GetAccessToken(User.Id, KeyOf('object-2'), ['Mail.Read']);
+  except
+    on Error: ELinkedAccountNeedsReconnect do
+      RaisedClass := Error.ClassType;
+  end;
+
+  Assert.AreEqual(ELinkedAccountNeedsReconnect, RaisedClass);
 end;
 
 procedure TLinkedAccountsTests.NeedsReconnectRaisesWithoutUpstreamCall;

@@ -50,8 +50,10 @@ type
     function ListForUser(const UserId: string): IReadOnlyList<TLinkedAccount>;
 
     // Raises ELinkedAccountNotFound for an unknown account or one of another user.
-    // Raises ELinkedAccountNeedsReconnect (reason 'revoked' or 'missing_scopes') when the account has to be linked again.
+    // Raises ELinkedAccountNeedsReconnect (reason 'revoked' or 'missing_scopes') when the account has to be linked again;
+    // as ELoginIdentityRevoked when the upstream provider rejects the refresh token of the account the user signs in with.
     // The scopes openid, profile, offline_access and email are not checked against the granted scopes.
+    // The upstream token is asked for RequiredScopes only, and cached per set of scopes.
     function GetAccessToken(const UserId: string; const Key: TAccountKey; const RequiredScopes: TArray<string>): TUpstreamAccessToken;
 
     // Raises ELinkedAccountNotFound for an unknown account or one of another user.

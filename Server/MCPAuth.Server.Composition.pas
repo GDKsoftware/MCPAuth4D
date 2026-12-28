@@ -330,6 +330,9 @@ begin
   FAuthSettings.ProjectTemplatesPath := FSettings.ProjectTemplatesPath;
   FAuthSettings.LibraryTemplatesPath := FSettings.LibraryTemplatesPath;
   FAuthSettings.SecureCookies        := StartsText(HttpsScheme, FSettings.Issuer);
+  FAuthSettings.GrantLifetimeDays    := FSettings.GrantLifetimeDays;
+  FAuthSettings.MaxPendingSignIns    := FSettings.MaxPendingSignIns;
+  FAuthSettings.MaxStateLength       := FSettings.MaxStateLength;
 
   const Protector = TAesGcmProtector.Create(FSettings.KeyRing);
   FTokens := TTokenGenerator.Create;

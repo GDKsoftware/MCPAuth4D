@@ -22,6 +22,9 @@ type
     property Reason: string read FReason;
   end;
 
+  // The upstream provider rejects the refresh token of the account the user signs in with.
+  ELoginIdentityRevoked = class(ELinkedAccountNeedsReconnect);
+
 implementation
 
 { ELinkedAccountNeedsReconnect }
