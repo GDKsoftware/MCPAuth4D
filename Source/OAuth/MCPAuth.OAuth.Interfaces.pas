@@ -21,6 +21,9 @@ type
     function TryGet(const Id: string; out Pending: TPendingAuthorization): Boolean;
     function TryTake(const Id: string; out Pending: TPendingAuthorization): Boolean;
 
+    // Counts every stored entry, also the expired ones that are not deleted yet.
+    function Count: Integer;
+
     // Returns the number of deleted entries.
     function DeleteExpired(const NowUtc: TDateTime): Integer;
   end;

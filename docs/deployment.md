@@ -126,6 +126,20 @@ An MCP server gets a unit of its own in the same way, with its service secret in
 The public listener goes behind TLS; the internal listener is never proxied. MCP servers on the same host call `http://127.0.0.1:8101` directly.
 
 ```
+# In the http block. Starting a sign-in and registering a client need no account, so each address gets a rate.
+# A request whose key is empty is not counted.
+map $uri $mcpauth_signin_key {
+    default     "";
+    /authorize  $binary_remote_addr;
+    /login      $binary_remote_addr;
+}
+map $uri $mcpauth_register_key {
+    default     "";
+    /register   $binary_remote_addr;
+}
+limit_req_zone $mcpauth_signin_key   zone=mcpauth_signin:10m   rate=2r/s;
+limit_req_zone $mcpauth_register_key zone=mcpauth_register:10m rate=1r/s;
+
 server {
     listen 443 ssl;
     server_name auth.example.com;
@@ -139,6 +153,10 @@ server {
     }
 
     location / {
+        limit_req zone=mcpauth_signin burst=10 nodelay;
+        limit_req zone=mcpauth_register burst=20 nodelay;
+        limit_req_status 429;
+
         proxy_pass http://127.0.0.1:8100;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -171,6 +189,7 @@ server {
 }
 ```
 
+- The rates count per client address. `/authorize` and `/login` are opened by the browser of a user. `/register` is called by the MCP client, which for a hosted client is the service of its vendor: many users then share a few addresses, so raise that rate when registrations are refused with 429. `/token` has no rate here for the same reason.
 - The MCP server sets `ResourceUri` to its public URI (`https://mcp.example.com/whoami/mcp`), `AuthorizationServers` to the issuer, and `AllowedHosts` to its public host name. Delphi-MCP-Server derives the `resource_metadata` URL in its 401 challenge from `ResourceUri` and answers that metadata path itself.
 - `proxy_buffering off` keeps streamed MCP responses flowing.
 - With several MCP servers, add a `location` pair per server and an entry per server in the registry.

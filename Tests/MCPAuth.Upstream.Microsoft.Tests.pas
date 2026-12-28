@@ -49,6 +49,12 @@ type
     procedure RefreshRequestsOnlyTheGivenScopes;
 
     [Test]
+    procedure RefreshWithoutScopesRequestsTheSignInScopes;
+
+    [Test]
+    procedure RefreshResponseWithoutScopeHasTheRequestedScope;
+
+    [Test]
     procedure RefreshInvalidGrantRaisesGrantRevoked;
 
     [Test]
@@ -191,7 +197,7 @@ begin
   const IdToken = TFakeJwt.Unsigned(IdentityClaims);
   FHttp.EnqueueResponse(200, TokenResponseJson(IdToken));
 
-  const Tokens = FProvider.Refresh(RefreshTokenValue, []);
+  const Tokens = FProvider.Refresh(RefreshTokenValue, ['Mail.Read']);
 
   Assert.AreEqual(AccessTokenValue, Tokens.AccessToken);
   Assert.AreEqual(NewRefreshTokenValue, Tokens.RefreshToken);
@@ -200,7 +206,7 @@ begin
   const Request = FHttp.LastRequest;
   Assert.AreEqual('refresh_token', Request.GetField('grant_type'));
   Assert.AreEqual(RefreshTokenValue, Request.GetField('refresh_token'));
-  Assert.AreEqual(GrantedScope, Request.GetField('scope'));
+  Assert.AreEqual('Mail.Read openid profile offline_access', Request.GetField('scope'));
   Assert.AreEqual(ClientSecret, Request.GetField('client_secret'));
 end;
 
@@ -224,6 +230,24 @@ begin
   FProvider.Refresh(RefreshTokenValue, ['openid', 'Mail.Read']);
 
   Assert.AreEqual('openid Mail.Read profile offline_access', FHttp.LastRequest.GetField('scope'));
+end;
+
+procedure TMicrosoftUpstreamProviderTests.RefreshWithoutScopesRequestsTheSignInScopes;
+begin
+  FHttp.EnqueueResponse(200, TokenResponseJson(TFakeJwt.Unsigned(IdentityClaims)));
+
+  FProvider.Refresh(RefreshTokenValue, []);
+
+  Assert.AreEqual('openid profile offline_access', FHttp.LastRequest.GetField('scope'));
+end;
+
+procedure TMicrosoftUpstreamProviderTests.RefreshResponseWithoutScopeHasTheRequestedScope;
+begin
+  FHttp.EnqueueResponse(200, Format('{"token_type":"Bearer","access_token":"%s","expires_in":3600}', [AccessTokenValue]));
+
+  const Tokens = FProvider.Refresh(RefreshTokenValue, ['Mail.Read']);
+
+  Assert.AreEqual('Mail.Read openid profile offline_access', Tokens.Scope);
 end;
 
 procedure TMicrosoftUpstreamProviderTests.ServerErrorRaisesUpstreamErrorWithoutTokens;

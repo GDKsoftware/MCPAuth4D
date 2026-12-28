@@ -8,6 +8,9 @@ type
     class function AreAllCharactersAllowed(const Verifier: string): Boolean; static;
 
   public
+    // An S256 challenge is the base64url text of a SHA-256 hash: always 43 characters.
+    class function IsChallenge(const Value: string): Boolean; static;
+
     class function NewVerifier: string; static;
     class function ChallengeOf(const Verifier: string): string; static;
     class function Verify(const Verifier, Challenge: string): Boolean; static;
@@ -24,6 +27,7 @@ uses
 const
   MinVerifierLength = 43;
   MaxVerifierLength = 128;
+  ChallengeLength = 43;
 
 { TPkce }
 
@@ -35,6 +39,22 @@ begin
     const IsPunctuation = CharInSet(Character, ['-', '.', '_', '~']);
     const IsAllowed = (IsLetterOrDigit or IsPunctuation);
     if not IsAllowed then
+      Exit(False);
+  end;
+
+  Result := True;
+end;
+
+class function TPkce.IsChallenge(const Value: string): Boolean;
+begin
+  const HasChallengeLength = (Value.Length = ChallengeLength);
+  if not HasChallengeLength then
+    Exit(False);
+
+  for var Character in Value do
+  begin
+    const IsBase64UrlCharacter = CharInSet(Character, ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']);
+    if not IsBase64UrlCharacter then
       Exit(False);
   end;
 

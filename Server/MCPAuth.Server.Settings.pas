@@ -19,6 +19,7 @@ type
     class function ReadRequired(const ReadVariable: TVariableReader; const Name: string): string; static;
     class function ReadOptional(const ReadVariable: TVariableReader; const Name, DefaultValue: string): string; static;
     class function ReadPort(const ReadVariable: TVariableReader; const Name: string; const DefaultPort: Word): Word; static;
+    class function ReadCount(const ReadVariable: TVariableReader; const Name: string; const DefaultCount: Integer): Integer; static;
     class function ReadFlag(const ReadVariable: TVariableReader; const Name: string): Boolean; static;
     class function ReadStore(const ReadVariable: TVariableReader): TServerStoreKind; static;
     class function ReadKeyRing(const ReadVariable: TVariableReader): IKeyRing; static;
@@ -26,6 +27,7 @@ type
     class function FindFolder(const ExecutableFolder, FolderName, Marker: string): string; static;
 
     procedure ReadMicrosoft(const ReadVariable: TVariableReader);
+    procedure ReadLimits(const ReadVariable: TVariableReader);
 
   public
     Issuer: string;
@@ -43,6 +45,9 @@ type
     MicrosoftCertificatePath: string;
     MicrosoftClientSecret: string;
     AllowHttpResources: Boolean;
+    GrantLifetimeDays: Integer;
+    MaxPendingSignIns: Integer;
+    MaxStateLength: Integer;
     KeyRing: IKeyRing;
     Warnings: TArray<string>;
 
@@ -60,6 +65,7 @@ implementation
 
 uses
   System.IOUtils,
+  MCPAuth.OAuth.Settings,
   MCPAuth.Server.Exceptions;
 
 const
@@ -79,6 +85,9 @@ const
   MicrosoftCertificateVariable = 'MCPAUTH_MICROSOFT_CERTIFICATE';
   MicrosoftClientSecretVariable = 'MCPAUTH_MICROSOFT_CLIENT_SECRET';
   AllowHttpResourcesVariable = 'MCPAUTH_ALLOW_HTTP_RESOURCES';
+  GrantDaysVariable = 'MCPAUTH_GRANT_DAYS';
+  MaxPendingSignInsVariable = 'MCPAUTH_MAX_PENDING_SIGNINS';
+  MaxStateLengthVariable = 'MCPAUTH_MAX_STATE_LENGTH';
   MasterKeyVariable = 'MCPAUTH_MASTER_KEY';
 
   LoopbackAddress = '127.0.0.1';
@@ -137,6 +146,7 @@ begin
   Result.AllowHttpResources   := ReadFlag(ReadVariable, AllowHttpResourcesVariable);
 
   Result.ReadMicrosoft(ReadVariable);
+  Result.ReadLimits(ReadVariable);
   Result.KeyRing := ReadKeyRing(ReadVariable);
 end;
 
@@ -166,6 +176,17 @@ begin
     raise EServerConfiguration.CreateFmt(InvalidVariable, [Name]);
 
   Result := Port;
+end;
+
+class function TServerSettings.ReadCount(const ReadVariable: TVariableReader; const Name: string; const DefaultCount: Integer): Integer;
+begin
+  const Value = ReadVariable(Name).Trim;
+  if Value.IsEmpty then
+    Exit(DefaultCount);
+
+  const IsValidCount = (TryStrToInt(Value, Result) and (Result >= 0));
+  if not IsValidCount then
+    raise EServerConfiguration.CreateFmt(InvalidVariable, [Name]);
 end;
 
 class function TServerSettings.ReadFlag(const ReadVariable: TVariableReader; const Name: string): Boolean;
@@ -255,6 +276,15 @@ begin
     Warnings := Warnings + [Format(CertificateWinsOverSecret, [MicrosoftCertificateVariable, MicrosoftClientSecretVariable])];
     MicrosoftClientSecret := '';
   end;
+end;
+
+procedure TServerSettings.ReadLimits(const ReadVariable: TVariableReader);
+begin
+  const Defaults = TMCPAuthSettings.Defaults(Issuer);
+
+  GrantLifetimeDays := ReadCount(ReadVariable, GrantDaysVariable, Defaults.GrantLifetimeDays);
+  MaxPendingSignIns := ReadCount(ReadVariable, MaxPendingSignInsVariable, Defaults.MaxPendingSignIns);
+  MaxStateLength    := ReadCount(ReadVariable, MaxStateLengthVariable, Defaults.MaxStateLength);
 end;
 
 function TServerSettings.IsMicrosoftActive: Boolean;

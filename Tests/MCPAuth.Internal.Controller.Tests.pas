@@ -13,6 +13,7 @@ uses
   MCPAuth.Upstream.Interfaces,
   MCPAuth.Identity.Interfaces,
   MCPAuth.OAuth.Types,
+  MCPAuth.Identity.Types,
   MCPAuth.Web.Types,
   MCPAuth.Web.Router,
   MCPAuth.Internal.Controller;
@@ -38,6 +39,9 @@ type
     function CallAsB(const Path, Body: string): TWebResponse;
     procedure SaveToken(const Token, UserId, Resource: string; const Kind: TTokenKind);
     function LinkFakeAccount(const UserId, ObjectId: string): string;
+    function SignInWithFakeAccount(const ObjectId: string): TLinkedAccount;
+    function IsActive(const IntrospectionResponse: TWebResponse): Boolean;
+    function UpstreamTokenBody(const UserId, AccountKey: string): string;
     function LinkOtherAccount(const UserId: string): string;
     procedure EnsureUser(const UserId: string);
     function HeaderValue(const Response: TWebResponse; const Name: string): string;
@@ -102,6 +106,15 @@ type
     procedure UpstreamTokenAfterRevocationIs409Revoked;
 
     [Test]
+    procedure UpstreamTokenIsAskedForTheScopesOfTheCallingResourceOnly;
+
+    [Test]
+    procedure RevokedSignInAccountEndsEveryGrantOfTheUser;
+
+    [Test]
+    procedure RevokedLinkedAccountKeepsTheGrantsOfTheUser;
+
+    [Test]
     procedure MalformedBodyIs400;
 
     [Test]
@@ -122,7 +135,6 @@ uses
   MCPAuth.Secret.KeyRing,
   MCPAuth.Secret.AesGcm,
   MCPAuth.Store.Memory,
-  MCPAuth.Identity.Types,
   MCPAuth.Identity.Accounts,
   MCPAuth.Identity.Access.AllowAll,
   MCPAuth.Resource.Registry.Json,
@@ -143,6 +155,7 @@ const
   UserTwo = 'user-2';
   ObjectIdWithColons = 'f:Realm:Carol';
   AccessTokenValue = 'access-token-1';
+  OtherAccessTokenValue = 'access-token-2';
   RefreshTokenValue = 'refresh-token-1';
   StatusOk = 200;
   StatusBadRequest = 400;
@@ -150,7 +163,9 @@ const
   StatusForbidden = 403;
   StatusNotFound = 404;
   StatusConflict = 409;
-  GrantedScopes = 'openid offline_access read';
+  GrantedScopes = 'openid offline_access read send';
+  IntrospectPath = '/internal/introspect';
+  UpstreamTokenPath = '/internal/upstream-token';
   InactiveBody = '{"active":false}';
   OneHourInSeconds = 3600;
 
@@ -195,11 +210,12 @@ end;
 function TInternalControllerTests.BuildResourceRegistryJson: string;
 begin
   const Entry = '{"resource":"%s","name":"%s","service_id":"%s","service_secret_sha256":"%s","providers":[%s]}';
-  const FakeEntry = '{"provider":"fake","scopes":["read"]}';
+  const FakeEntryA = '{"provider":"fake","scopes":["read"]}';
+  const FakeEntryB = '{"provider":"fake","scopes":["read","send"]}';
   const OtherEntry = '{"provider":"other","scopes":["write"]}';
 
-  const EntryA = Format(Entry, [ResourceA, 'Resource A', 'service-a', TTokenHash.Of(ServiceSecretA), FakeEntry]);
-  const EntryB = Format(Entry, [ResourceB, 'Resource B', 'service-b', TTokenHash.Of(ServiceSecretB), FakeEntry + ',' + OtherEntry]);
+  const EntryA = Format(Entry, [ResourceA, 'Resource A', 'service-a', TTokenHash.Of(ServiceSecretA), FakeEntryA]);
+  const EntryB = Format(Entry, [ResourceB, 'Resource B', 'service-b', TTokenHash.Of(ServiceSecretB), FakeEntryB + ',' + OtherEntry]);
   Result := Format('{"resources":[%s,%s]}', [EntryA, EntryB]);
 end;
 
@@ -261,6 +277,30 @@ begin
   FProvider.SetIdentity(TenantId, ObjectId, 'Display ' + ObjectId, ObjectId + '@example.test');
   const Tokens = FProvider.Refresh(FProvider.RefreshToken, []);
   Result := FAccounts.Link(UserId, Tokens).Key.Value;
+end;
+
+function TInternalControllerTests.SignInWithFakeAccount(const ObjectId: string): TLinkedAccount;
+begin
+  FProvider.SetIdentity(TenantId, ObjectId, 'Display ' + ObjectId, ObjectId + '@example.test');
+  const Tokens = FProvider.Refresh(FProvider.RefreshToken, []);
+  const User = FAccounts.ResolveOrCreateUser(Tokens);
+
+  Assert.IsTrue(FStores.LinkedAccounts.TryFind(User.Id, Tokens.Identity.Key, Result), 'sign-in account stored');
+end;
+
+function TInternalControllerTests.IsActive(const IntrospectionResponse: TWebResponse): Boolean;
+begin
+  const Json = JsonOf(IntrospectionResponse);
+  try
+    Result := Json.GetValue<Boolean>('active');
+  finally
+    Json.Free;
+  end;
+end;
+
+function TInternalControllerTests.UpstreamTokenBody(const UserId, AccountKey: string): string;
+begin
+  Result := Format('{"sub":"%s","account":"%s"}', [UserId, AccountKey]);
 end;
 
 function TInternalControllerTests.LinkOtherAccount(const UserId: string): string;
@@ -527,6 +567,53 @@ begin
 
   Assert.AreEqual(StatusConflict, Response.StatusCode);
   Assert.AreEqual('{"error":"reconnect_required","reason":"revoked"}', Response.Body);
+end;
+
+procedure TInternalControllerTests.UpstreamTokenIsAskedForTheScopesOfTheCallingResourceOnly;
+begin
+  const Key = LinkFakeAccount(UserOne, 'object-1');
+  SaveToken(AccessTokenValue, UserOne, ResourceA, TTokenKind.Access);
+  SaveToken(OtherAccessTokenValue, UserOne, ResourceB, TTokenKind.Access);
+  const RefreshesBefore = FProvider.RefreshCount;
+
+  const ResponseA = CallAsA(UpstreamTokenPath, UpstreamTokenBody(UserOne, Key));
+  const ScopesForA = string.Join(' ', FProvider.LastRefreshScopes);
+  const ResponseB = CallAsB(UpstreamTokenPath, UpstreamTokenBody(UserOne, Key));
+  const ScopesForB = string.Join(' ', FProvider.LastRefreshScopes);
+
+  Assert.AreEqual(StatusOk, ResponseA.StatusCode);
+  Assert.AreEqual(StatusOk, ResponseB.StatusCode);
+  Assert.AreEqual('read', ScopesForA);
+  Assert.AreEqual('read send', ScopesForB);
+  Assert.AreEqual(RefreshesBefore + 2, FProvider.RefreshCount, 'resource B does not get the token of resource A');
+  Assert.AreNotEqual(ResponseA.Body, ResponseB.Body);
+end;
+
+procedure TInternalControllerTests.RevokedSignInAccountEndsEveryGrantOfTheUser;
+begin
+  const Account = SignInWithFakeAccount('object-1');
+  SaveToken(AccessTokenValue, Account.UserId, ResourceA, TTokenKind.Access);
+  SaveToken(OtherAccessTokenValue, Account.UserId, ResourceB, TTokenKind.Access);
+  FProvider.IsRevoked := True;
+
+  const Response = CallAsA(UpstreamTokenPath, UpstreamTokenBody(Account.UserId, Account.Key.Value));
+
+  Assert.AreEqual(StatusConflict, Response.StatusCode);
+  Assert.AreEqual('{"error":"reconnect_required","reason":"revoked"}', Response.Body);
+  Assert.IsFalse(IsActive(CallAsA(IntrospectPath, 'token=' + AccessTokenValue)), 'grant for the calling resource');
+  Assert.IsFalse(IsActive(CallAsB(IntrospectPath, 'token=' + OtherAccessTokenValue)), 'grant for another resource');
+end;
+
+procedure TInternalControllerTests.RevokedLinkedAccountKeepsTheGrantsOfTheUser;
+begin
+  const Key = LinkFakeAccount(UserOne, 'object-1');
+  SaveToken(AccessTokenValue, UserOne, ResourceA, TTokenKind.Access);
+  FProvider.IsRevoked := True;
+
+  const Response = CallAsA(UpstreamTokenPath, UpstreamTokenBody(UserOne, Key));
+
+  Assert.AreEqual(StatusConflict, Response.StatusCode);
+  Assert.IsTrue(IsActive(CallAsA(IntrospectPath, 'token=' + AccessTokenValue)), 'the user still signs in with another account');
 end;
 
 procedure TInternalControllerTests.MalformedBodyIs400;

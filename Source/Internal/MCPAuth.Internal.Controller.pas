@@ -45,6 +45,7 @@ type
     function GetUpstreamToken(const Request: TWebRequest; const Resource: TResourceDefinition): TWebResponse;
     function IntrospectionOf(const Token: TIssuedToken): TWebResponse;
     function IssueUpstreamToken(const UserId: string; const Key: TAccountKey; const Provider: TResourceProvider): TWebResponse;
+    procedure RevokeGrantsOf(const UserId: string);
     function BuildAccountList(const UserId: string; const Resource: TResourceDefinition): TWebResponse;
 
   public
@@ -345,6 +346,10 @@ begin
       Result := ReplyError(StatusNotFound, 'account_not_found');
     on E: ELinkedAccountNeedsReconnect do
     begin
+      // Every grant of the user rests on a sign-in with that account, so they end with it.
+      if E is ELoginIdentityRevoked then
+        RevokeGrantsOf(UserId);
+
       const Json = TJSONObject.Create;
       try
         Json.AddPair('error', ReconnectRequiredError);
@@ -354,6 +359,14 @@ begin
         Json.Free;
       end;
     end;
+  end;
+end;
+
+procedure TInternalController.RevokeGrantsOf(const UserId: string);
+begin
+  for var Family in FTokens.ListFamiliesForUser(UserId) do
+  begin
+    FTokens.DeleteFamily(Family.FamilyId);
   end;
 end;
 

@@ -23,6 +23,7 @@ type
     procedure Put(const Pending: TPendingAuthorization);
     function TryGet(const Id: string; out Pending: TPendingAuthorization): Boolean;
     function TryTake(const Id: string; out Pending: TPendingAuthorization): Boolean;
+    function Count: Integer;
     function DeleteExpired(const NowUtc: TDateTime): Integer;
   end;
 
@@ -75,6 +76,16 @@ begin
       FPending.Remove(Id);
     end;
     Result := (IsFound and (Pending.ExpiresAtUtc > FClock.NowUtc));
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TMemoryPendingAuthorizationStore.Count: Integer;
+begin
+  FLock.Enter;
+  try
+    Result := FPending.Count;
   finally
     FLock.Leave;
   end;

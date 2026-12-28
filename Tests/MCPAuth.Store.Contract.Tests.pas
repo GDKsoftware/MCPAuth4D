@@ -106,6 +106,9 @@ type
     procedure DeleteExpiredRemovesOnlyExpiredPending;
 
     [Test]
+    procedure PendingCountIncludesExpiredEntriesUntilTheyAreDeleted;
+
+    [Test]
     procedure DeleteExpiredRemovesOnlyExpiredGrants;
 
     [Test]
@@ -598,6 +601,22 @@ begin
   var Pending: TPendingAuthorization;
   Assert.IsTrue(FStores.Pending.TryGet('valid', Pending));
   Assert.AreEqual(0, FStores.Pending.DeleteExpired(IncMinute(BaseTime, 10)));
+end;
+
+procedure TStoreContractTests.PendingCountIncludesExpiredEntriesUntilTheyAreDeleted;
+begin
+  RequireStore;
+
+  const CountBefore = FStores.Pending.Count;
+  FStores.Pending.Put(NewPending('expired', IncMinute(BaseTime, 5)));
+  FStores.Pending.Put(NewPending('valid', IncMinute(BaseTime, 20)));
+  const CountWithBoth = FStores.Pending.Count;
+
+  FStores.Pending.DeleteExpired(IncMinute(BaseTime, 10));
+
+  Assert.AreEqual(0, CountBefore);
+  Assert.AreEqual(2, CountWithBoth);
+  Assert.AreEqual(1, FStores.Pending.Count);
 end;
 
 procedure TStoreContractTests.DeleteExpiredRemovesOnlyExpiredGrants;

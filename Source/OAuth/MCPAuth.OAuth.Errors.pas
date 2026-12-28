@@ -17,6 +17,7 @@ type
     InvalidScope = 'invalid_scope';
     InvalidTarget = 'invalid_target';
     AccessDenied = 'access_denied';
+    TemporarilyUnavailable = 'temporarily_unavailable';
     InvalidRedirectUri = 'invalid_redirect_uri';
     InvalidClientMetadata = 'invalid_client_metadata';
   end;
